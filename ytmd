@@ -1,0 +1,4 @@
+#!/bin/sh
+# Run ytmd.py with the project virtual environment.
+DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+exec "$DIR/.venv/bin/python" "$DIR/ytmd.py" "$@"
