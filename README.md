@@ -14,7 +14,8 @@ For each track, the script:
 - takes the genre from the library or from MusicBrainz;
 - saves `cover.jpg` and embeds the cover;
 - adds lyrics from LRCLIB or YouTube Music (synced lyrics go to a `.lrc` file);
-- writes the album sort tag `<release date> <album>`, so players sort albums by date.
+- writes the album sort tag `<release date> <album>`, so players sort albums by date;
+- removes invisible characters (such as zero-width spaces) from names and tags.
 
 The script finds existing folders and tracks with a loose name match.
 If you run it again, it skips the existing files.

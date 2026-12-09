@@ -63,6 +63,15 @@ MB_INTERVAL = 1.1  # MusicBrainz allows one request per second
 MB_MAX_RELEASE_PAGES = 10  # pages of 100 releases to compare track lengths
 
 
+# Zero-width spaces, joiners, direction marks, BOM, and soft hyphens. YouTube Music
+# titles sometimes contain them. They are not visible, but they break search.
+INVISIBLE = re.compile("[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]")
+
+
+def clean_text(text: str) -> str:
+    return INVISIBLE.sub("", text)
+
+
 @dataclass
 class Track:
     video_id: str
@@ -70,6 +79,10 @@ class Track:
     artists: list[str]
     number: int | None = None
     duration: int | None = None
+
+    def __post_init__(self):
+        self.title = clean_text(self.title)
+        self.artists = [clean_text(a) for a in self.artists]
 
 
 @dataclass
@@ -85,6 +98,10 @@ class Release:
     sort: str | None = None  # album sort tag: "YYYY-MM-DD Title"
     mb_genre: str | None = None  # genre from MusicBrainz
     mb_id: str | None = None  # MusicBrainz release group ID
+
+    def __post_init__(self):
+        self.title = clean_text(self.title)
+        self.artist = clean_text(self.artist)
 
 
 def _use_color(stream) -> bool:
@@ -815,9 +832,24 @@ class Downloader:
             log(OUT("  + cover.jpg", "green"))
         return data
 
+    def fix_invisible(self, path: Path) -> Path:
+        """Remove invisible characters from a file or folder name. Return the new path."""
+        clean = path.with_name(clean_text(path.name))
+        if clean == path or not path.exists():
+            return clean if not path.exists() else path
+        if clean.exists():
+            warn(ERR(f"  ! cannot rename {path.name!r}: {clean.name} exists", "yellow"))
+            return path
+        if self.args.dry_run:
+            log(OUT(f"  would rename {path.name!r} -> {clean.name}", "yellow"))
+            return path
+        path.rename(clean)
+        log(OUT(f"  renamed {path.name!r} -> {clean.name}", "yellow"))
+        return clean
+
     def process_release(self, release: Release) -> None:
-        artist_dir = self.lib.artist_dir(release.artist)
-        folder = self.lib.release_dir(artist_dir, release)
+        artist_dir = self.fix_invisible(self.lib.artist_dir(release.artist))
+        folder = self.fix_invisible(self.lib.release_dir(artist_dir, release))
         total = release.total or len(release.tracks)
         log("\n" + OUT("== ", "bold", "cyan") + OUT(release.artist, "bold", "cyan")
             + OUT(" - ", "cyan") + OUT(release.title, "bold")
@@ -889,6 +921,10 @@ class Downloader:
         path = self.lib.find_track_file(folder, t)
         downloaded = False
         if path:
+            lrc = path.with_suffix(".lrc")
+            path = self.fix_invisible(path)
+            if lrc.exists():
+                self.fix_invisible(lrc)
             status = OUT("exists", "blue")
         elif self.args.no_download:
             return OUT("missing (skipped: --no-download)", "yellow")
@@ -919,8 +955,10 @@ class Downloader:
         if self.args.genre:
             wanted["genre"] = self.args.genre  # an explicit option wins over the folder tags
         for key in TAG_KEYS:
-            value = wanted[key]
-            if value and (overwrite or not tags.get(key)):
+            value = clean_text(wanted[key]) if wanted[key] else None
+            current = tags.get(key)
+            # A value with invisible characters is replaced by the clean value.
+            if value and (overwrite or not current or INVISIBLE.search(current)):
                 tags.set(key, value, total if key == "tracknumber" else None)
         if cover and (overwrite or not tags.has_cover()):
             tags.set_cover(cover)
