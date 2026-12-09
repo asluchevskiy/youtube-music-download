@@ -1012,7 +1012,9 @@ class Downloader:
             value = clean_text(wanted[key]) if wanted[key] else None
             current = tags.get(key)
             # A damaged value (mojibake, invisible characters) is replaced by the clean value.
-            if value and (overwrite or not current or clean_text(current) != current):
+            # An explicit --genre replaces a different genre without --overwrite-tags.
+            explicit = key == "genre" and self.args.genre and current != value
+            if value and (overwrite or explicit or not current or clean_text(current) != current):
                 tags.set(key, value, total if key == "tracknumber" else None)
         if cover and (overwrite or not tags.has_cover()):
             tags.set_cover(cover)
@@ -1132,7 +1134,8 @@ def main() -> int:
                         help="for artist URLs: which releases to process (default: %(default)s)")
     parser.add_argument("--genre", help="genre tag; by default the script takes the most common "
                                         "genre from the artist's existing files, "
-                                        "else the artist's genre in MusicBrainz")
+                                        "else the artist's genre in MusicBrainz; "
+                                        "this option also replaces the genre of existing files")
     parser.add_argument("--no-download", action="store_true",
                         help="do not download missing tracks; only fix tags of existing files")
     parser.add_argument("--overwrite-tags", action="store_true",

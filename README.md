@@ -50,7 +50,7 @@ Main options:
 - `-n`: show what the script would do, without changes.
 - `--no-download`: only update tags, cover, and lyrics of existing files.
 - `-c m4a` or `-c opus`: keep the original stream without re-encoding.
-- `--genre "Doom Metal"`: set the genre.
+- `--genre "Doom Metal"`: set the genre. The option also replaces the genre of existing files.
 - `--overwrite-tags`: replace existing tags.
 - `--cookies-from-browser chrome`: use your login (Premium quality, about 256 kbps).
 - `-o DIR`: use another library directory (default: `~/music`).
