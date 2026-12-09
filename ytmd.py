@@ -18,6 +18,7 @@ import base64
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 import unicodedata
@@ -39,6 +40,13 @@ from mutagen.oggvorbis import OggVorbis
 from ytmusicapi import YTMusic
 
 CODECS = ("mp3", "opus", "m4a")
+# For opus and m4a, take a stream in the same codec, so ffmpeg only copies it.
+# With Premium cookies, YouTube Music has Opus 774 and AAC 141 (both about 256 kbps).
+FORMATS = {
+    "mp3": "bestaudio/best",
+    "opus": "bestaudio[acodec=opus]/bestaudio/best",
+    "m4a": "bestaudio[ext=m4a]/bestaudio/best",
+}
 AUDIO_EXTS = {".mp3", ".flac", ".m4a", ".opus", ".ogg"}
 COVER_NAMES = ("cover.jpg", "cover.jpeg", "cover.png", "folder.jpg", "front.jpg")
 COVER_SIZE = 1200
@@ -523,7 +531,7 @@ class Downloader:
         if self.ext == "mp3":
             pp["preferredquality"] = str(self.args.bitrate)
         opts: dict = {
-            "format": "bestaudio/best",
+            "format": FORMATS[self.ext],
             "outtmpl": outtmpl,
             "postprocessors": [pp],
             "quiet": not self.args.verbose,
@@ -716,10 +724,29 @@ def run(url: str, dl: Downloader, args: argparse.Namespace) -> None:
         dl.process_playlist(ident)
 
 
+def config_path() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
+    return Path(base) / "ytmd" / "config"
+
+
+def config_args(argv: list[str]) -> list[str]:
+    """Read default options from the config file. Command-line options come later and win."""
+    path = config_path()
+    if "--no-config" in argv or not path.is_file():
+        return []
+    args: list[str] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            args.extend(shlex.split(line))
+    return args
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Download albums, artists, playlists, and tracks from YouTube Music "
-                    "into a library with the layout <Artist>/<Album> (<Year>)/NN - <Title>.")
+                    "into a library with the layout <Artist>/<Album> (<Year>)/NN - <Title>.",
+        epilog=f"Default options are read from {config_path()}, one or more options per line.")
     parser.add_argument("urls", nargs="+", help="music.youtube.com URLs")
     parser.add_argument("-o", "--output", default="~/music",
                         help="library directory (default: %(default)s)")
@@ -741,11 +768,17 @@ def main() -> int:
                         help="use cookies of this browser (firefox, chrome, ...), "
                              "for example for Premium quality or age-restricted tracks")
     parser.add_argument("--cookies", metavar="FILE", help="Netscape cookies.txt file")
+    parser.add_argument("--no-cookies", action="store_true",
+                        help="do not use cookies, even if the config file sets them")
+    parser.add_argument("--no-config", action="store_true", help="ignore the config file")
     parser.add_argument("--sleep", type=float, default=0, help="seconds to wait before each track")
     parser.add_argument("-n", "--dry-run", action="store_true",
                         help="show what the script would do; change no files")
     parser.add_argument("-v", "--verbose", action="store_true", help="show yt-dlp output")
-    args = parser.parse_args()
+    argv = sys.argv[1:]
+    args = parser.parse_args(config_args(argv) + argv)
+    if args.no_cookies:
+        args.cookies_from_browser = args.cookies = None
 
     if not shutil.which("ffmpeg"):
         warn(ERR("ffmpeg is not installed.", "bold", "red"))

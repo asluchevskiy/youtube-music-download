@@ -85,9 +85,30 @@ Useful options:
 - `-c opus` or `-c m4a`: keep the original stream without re-encoding.
 - `--genre "Doom Metal"`: set the genre explicitly.
 - `--overwrite-tags`: replace existing tags with the YouTube Music data.
-- `--cookies-from-browser firefox`: use your browser login. This gives Premium
+- `--cookies-from-browser chrome`: use your browser login. This gives Premium
   quality and access to age-restricted tracks.
+- `--no-cookies`: do not use cookies, even if the config file sets them.
 - `-o DIR`: use another library directory (default: `~/music`).
+
+## YouTube Premium and the config file
+
+Without a login, YouTube Music gives about 130 kbps (Opus 251 or AAC 140).
+With YouTube Premium cookies, it gives about 256 kbps (AAC 141 or Opus 774).
+
+To use your login every time, put default options into `~/.config/ytmd/config`.
+Write one or more options per line. Lines that start with `#` are comments.
+
+```
+# ~/.config/ytmd/config
+--cookies-from-browser chrome
+```
+
+Command-line options override the config file. Use `--no-config` to ignore it.
+On Linux, Chrome and Brave encrypt cookies with a key in the system keyring.
+The `secretstorage` package (in `requirements.txt`) reads that key.
+
+Caution: YouTube can limit an account that downloads a lot.
+For large downloads, such as a full discography, add `--sleep 5`.
 
 The output is colored in a terminal. Set `NO_COLOR=1` to disable color,
 or `FORCE_COLOR=1` to keep color in a pipe (for example, `| less -R`).
@@ -96,9 +117,10 @@ If some tracks fail, run the same command again. The script skips the existing f
 
 ## Notes
 
-- YouTube supplies lossy audio (Opus about 160 kbps, or AAC 128 kbps without Premium).
-  The MP3 320 kbps file is a re-encode. It matches the library format,
-  but it does not improve quality. Use `-c opus` to keep the original stream.
+- YouTube supplies only lossy audio. The MP3 file is a re-encode of it.
+  It matches the library format, but it does not improve quality.
+  Use `-c m4a` (AAC) or `-c opus` to keep the original stream without re-encoding.
+  With Premium, `-c m4a` gives AAC 256 kbps, which most players support.
 - If YouTube changes its site and downloads stop, update yt-dlp:
 
 ```bash

@@ -1,3 +1,5 @@
 yt-dlp[default]
 ytmusicapi
 mutagen
+# Reads encrypted Chrome/Brave cookies on Linux (--cookies-from-browser).
+secretstorage
