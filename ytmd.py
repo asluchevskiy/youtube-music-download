@@ -60,6 +60,7 @@ TAG_KEYS = ("title", "artist", "album", "albumartist", "date", "tracknumber", "g
             "albumsort", "mb_releasegroupid")
 MB_API = "https://musicbrainz.org/ws/2"
 MB_INTERVAL = 1.1  # MusicBrainz allows one request per second
+LRCLIB_INTERVAL = 1.0  # seconds between LRCLIB requests
 MB_MAX_RELEASE_PAGES = 10  # pages of 100 releases to compare track lengths
 
 
@@ -316,14 +317,51 @@ def http_json(url: str) -> dict | list | None:
         raise
 
 
+class RateLimiter:
+    """Keep a minimum interval between requests to one service.
+
+    Retry when the server is busy (429 or 503). Wait for the Retry-After time,
+    or double the wait after each failed attempt.
+    """
+
+    RETRY_CODES = (429, 503)
+
+    def __init__(self, interval: float, attempts: int = 6, max_wait: float = 60.0):
+        self.interval = interval
+        self.attempts = attempts
+        self.max_wait = max_wait
+        self.last = 0.0
+
+    def get_json(self, url: str) -> dict | list | None:
+        delay = self.interval
+        for attempt in range(self.attempts):
+            wait = self.last + delay - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            try:
+                return http_json(url)
+            except urllib.error.HTTPError as exc:
+                if exc.code not in self.RETRY_CODES or attempt == self.attempts - 1:
+                    raise
+                retry_after = exc.headers.get("Retry-After", "")
+                backoff = min(2.0 ** (attempt + 1), self.max_wait)
+                delay = max(float(retry_after) if retry_after.isdigit() else 0, backoff)
+            finally:
+                self.last = time.monotonic()
+        return None
+
+
+_lrclib = RateLimiter(LRCLIB_INTERVAL)
+
+
 def lyrics_from_lrclib(artist: str, title: str, album: str, duration: int | None) -> Lyrics | None:
     params = {"artist_name": artist, "track_name": title, "album_name": album}
     if duration:
         params["duration"] = str(duration)
-    data = http_json("https://lrclib.net/api/get?" + urllib.parse.urlencode(params))
+    data = _lrclib.get_json("https://lrclib.net/api/get?" + urllib.parse.urlencode(params))
     if not data:
         # The exact query failed. Search by artist and title, then check the duration.
-        found = http_json("https://lrclib.net/api/search?" + urllib.parse.urlencode(
+        found = _lrclib.get_json("https://lrclib.net/api/search?" + urllib.parse.urlencode(
             {"artist_name": artist, "track_name": title})) or []
         found = [d for d in found
                  if not duration or not d.get("duration") or abs(d["duration"] - duration) <= 3]
@@ -365,7 +403,7 @@ def find_lyrics(yt: YTMusic, track: Track, album: str) -> Lyrics | None:
 # ---------------------------------------------------------------- MusicBrainz
 
 
-_mb_last = 0.0
+_mb = RateLimiter(MB_INTERVAL)
 _mb_groups_cache: dict[str, list[dict]] = {}
 _mb_artists_cache: dict[str, list[str]] = {}
 _mb_releases_cache: dict[str, list[dict]] = {}
@@ -373,28 +411,8 @@ _mb_genres_cache: dict[str, list[dict]] = {}
 
 
 def mb_get(path: str, params: dict) -> dict | None:
-    """Send one request to the MusicBrainz API.
-
-    Keep the rate limit. Retry when the server is busy (503): the search API
-    drops part of the requests under load.
-    """
-    global _mb_last
-    url = f"{MB_API}/{path}?" + urllib.parse.urlencode({**params, "fmt": "json"})
-    delay = MB_INTERVAL
-    for attempt in range(6):
-        wait = _mb_last + delay - time.monotonic()
-        if wait > 0:
-            time.sleep(wait)
-        try:
-            return http_json(url)
-        except urllib.error.HTTPError as exc:
-            if exc.code != 503 or attempt == 5:
-                raise
-            retry_after = exc.headers.get("Retry-After", "")
-            delay = max(float(retry_after) if retry_after.isdigit() else 0, 2.0 * (attempt + 1))
-        finally:
-            _mb_last = time.monotonic()
-    return None
+    """Send one request to the MusicBrainz API and keep its rate limit."""
+    return _mb.get_json(f"{MB_API}/{path}?" + urllib.parse.urlencode({**params, "fmt": "json"}))
 
 
 def lucene_quote(text: str) -> str:
