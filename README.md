@@ -33,11 +33,44 @@ It finds an existing track by its title or by its track number.
 3. It takes the album, album artist, year, and genre from the other files in the same folder.
    Thus a new track does not split an album in the player.
 4. If the artist has no genre in the folder, it takes the most common genre of
-   the artist's other files. YouTube Music does not supply genres.
+   the artist's other files. If these files have no genre, it takes the artist's
+   genre with the most votes in MusicBrainz, for example `Atmospheric Black Metal`.
+   YouTube Music does not supply genres. `--genre` overrides all these sources.
 5. It saves `cover.jpg` (1200x1200) and embeds the cover, if the file has none.
 6. It finds lyrics: first in [LRCLIB](https://lrclib.net) (synced and plain),
    then in YouTube Music (plain). It embeds plain lyrics in the file (`USLT`)
    and writes synced lyrics to a `.lrc` file next to the track.
+7. It writes the album sort tag (see below).
+
+## Album sort tag
+
+Players such as Rhythmbox sort the albums of an artist by the album sort tag.
+Without this tag, they sort the albums by title.
+The script writes the sort tag as `<first release date> <album>`,
+for example `2005-03-14 The Swan Road`. Thus the albums sort by release date.
+
+The script takes the first release date from [MusicBrainz](https://musicbrainz.org).
+It finds the release group (all editions of an album) in two steps:
+
+1. It compares the album title with the titles of the artist's release groups.
+   It also compares the Latin transliteration of Cyrillic titles,
+   so `Rozpad` matches `Розпад`.
+2. If no title matches (for example, YouTube Music shows a translated title),
+   it compares the track lengths with all editions of the artist's releases.
+
+If MusicBrainz has no match, the script uses the year from YouTube Music.
+A date with an unknown month or day gets `00`, for example `2005-00-00`.
+The script also saves the MusicBrainz release group ID. The next runs use this ID.
+
+| Format | Sort tag | Release group ID |
+|---|---|---|
+| MP3 (ID3) | `TSOA` | `TXXX:MusicBrainz Release Group Id` |
+| FLAC, Opus, Vorbis | `ALBUMSORT` | `MUSICBRAINZ_RELEASEGROUPID` |
+| M4A | `soal` | `----:com.apple.iTunes:MusicBrainz Release Group Id` |
+
+To add the sort tag to an existing library, run the script for each artist
+with `--no-download`. MusicBrainz allows one request per second,
+so the first run for a large artist takes some time.
 
 ## Installation
 
@@ -85,6 +118,9 @@ Useful options:
 - `-c opus` or `-c m4a`: keep the original stream without re-encoding.
 - `--genre "Doom Metal"`: set the genre explicitly.
 - `--overwrite-tags`: replace existing tags with the YouTube Music data.
+  With this option, the script also looks up the album sort tag again.
+- `--no-musicbrainz`: do not use MusicBrainz. The sort tag then uses the year,
+  and the genre comes only from `--genre` or the existing files.
 - `--cookies-from-browser chrome`: use your browser login. This gives Premium
   quality and access to age-restricted tracks.
 - `--no-cookies`: do not use cookies, even if the config file sets them.

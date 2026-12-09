@@ -8,6 +8,7 @@ Library layout (same as ~/music):
 
 Metadata comes from ytmusicapi. Audio comes from yt-dlp.
 Lyrics come from LRCLIB (synced) or YouTube Music (plain).
+The album sort tag comes from the first release date in MusicBrainz.
 For files that already exist, the script only adds missing tags, cover, and lyrics.
 """
 
@@ -21,6 +22,7 @@ import re
 import shlex
 import shutil
 import sys
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -32,9 +34,9 @@ from urllib.parse import parse_qs, urlparse
 
 import yt_dlp
 from mutagen.flac import FLAC, Picture
-from mutagen.id3 import (APIC, ID3, TALB, TCON, TDRC, TIT2, TPE1, TPE2, TRCK, USLT,
-                         ID3NoHeaderError)
-from mutagen.mp4 import MP4, MP4Cover
+from mutagen.id3 import (APIC, ID3, TALB, TCON, TDRC, TIT2, TPE1, TPE2, TRCK, TSOA, TXXX,
+                         USLT, ID3NoHeaderError)
+from mutagen.mp4 import MP4, MP4Cover, MP4FreeForm
 from mutagen.oggopus import OggOpus
 from mutagen.oggvorbis import OggVorbis
 from ytmusicapi import YTMusic
@@ -53,8 +55,12 @@ COVER_SIZE = 1200
 NO_ALBUM = "Без альбома"
 USER_AGENT = "ytmd/1.0 (personal music library tool)"
 # Album-level tags. New files copy them from other files in the same folder.
-ALBUM_KEYS = ("album", "albumartist", "date", "genre")
-TAG_KEYS = ("title", "artist", "album", "albumartist", "date", "tracknumber", "genre")
+ALBUM_KEYS = ("album", "albumartist", "date", "genre", "albumsort", "mb_releasegroupid")
+TAG_KEYS = ("title", "artist", "album", "albumartist", "date", "tracknumber", "genre",
+            "albumsort", "mb_releasegroupid")
+MB_API = "https://musicbrainz.org/ws/2"
+MB_INTERVAL = 1.1  # MusicBrainz allows one request per second
+MB_MAX_RELEASE_PAGES = 10  # pages of 100 releases to compare track lengths
 
 
 @dataclass
@@ -76,6 +82,9 @@ class Release:
     kind: str = "Album"
     browse_id: str | None = None
     total: int | None = None  # track count of the full release
+    sort: str | None = None  # album sort tag: "YYYY-MM-DD Title"
+    mb_genre: str | None = None  # genre from MusicBrainz
+    mb_id: str | None = None  # MusicBrainz release group ID
 
 
 def _use_color(stream) -> bool:
@@ -317,6 +326,215 @@ def find_lyrics(yt: YTMusic, track: Track, album: str) -> Lyrics | None:
     return None
 
 
+# ---------------------------------------------------------------- MusicBrainz
+
+
+_mb_last = 0.0
+_mb_groups_cache: dict[str, list[dict]] = {}
+_mb_artists_cache: dict[str, list[str]] = {}
+_mb_releases_cache: dict[str, list[dict]] = {}
+_mb_genres_cache: dict[str, list[dict]] = {}
+
+
+def mb_get(path: str, params: dict) -> dict | None:
+    """Send one request to the MusicBrainz API.
+
+    Keep the rate limit. Retry when the server is busy (503): the search API
+    drops part of the requests under load.
+    """
+    global _mb_last
+    url = f"{MB_API}/{path}?" + urllib.parse.urlencode({**params, "fmt": "json"})
+    delay = MB_INTERVAL
+    for attempt in range(6):
+        wait = _mb_last + delay - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            return http_json(url)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 503 or attempt == 5:
+                raise
+            retry_after = exc.headers.get("Retry-After", "")
+            delay = max(float(retry_after) if retry_after.isdigit() else 0, 2.0 * (attempt + 1))
+        finally:
+            _mb_last = time.monotonic()
+    return None
+
+
+def lucene_quote(text: str) -> str:
+    return '"' + re.sub(r'(["\\])', r"\\\1", text) + '"'
+
+
+def mb_artist_ids(artist: str) -> list[str]:
+    """Return the IDs of MusicBrainz artists with this name or alias, best match first."""
+    if artist not in _mb_artists_cache:
+        data = mb_get("artist", {"query": f"artist:{lucene_quote(artist)} OR alias:{lucene_quote(artist)}",
+                                 "limit": "10"}) or {}
+        wanted = norm(artist)
+        ids = []
+        for a in data.get("artists", []):
+            names = [a.get("name", ""), a.get("sort-name", "")]
+            names += [x.get("name", "") for x in a.get("aliases") or []]
+            if any(norm(n) == wanted for n in names):
+                ids.append(a["id"])
+        _mb_artists_cache[artist] = ids[:3]
+    return _mb_artists_cache[artist]
+
+
+def mb_artist_groups(artist_id: str) -> list[dict]:
+    """Return all release groups of an artist. The browse API is not part of the search load."""
+    if artist_id not in _mb_groups_cache:
+        groups: list[dict] = []
+        while True:
+            data = mb_get("release-group", {"artist": artist_id, "limit": "100", "inc": "genres",
+                                            "offset": str(len(groups))}) or {}
+            page = data.get("release-groups", [])
+            groups += page
+            if not page or len(groups) >= data.get("release-group-count", 0):
+                break
+        _mb_groups_cache[artist_id] = groups
+    return _mb_groups_cache[artist_id]
+
+
+def mb_artist_releases(artist_id: str) -> list[dict]:
+    """Return all releases (editions) of an artist with their release groups and tracks.
+
+    One request returns up to 100 releases with all track lengths.
+    """
+    if artist_id not in _mb_releases_cache:
+        releases: list[dict] = []
+        for _ in range(MB_MAX_RELEASE_PAGES):
+            data = mb_get("release", {"artist": artist_id, "limit": "100",
+                                      "offset": str(len(releases)),
+                                      "inc": "release-groups+media+recordings"}) or {}
+            page = data.get("releases", [])
+            releases += page
+            if not page or len(releases) >= data.get("release-count", 0):
+                break
+        _mb_releases_cache[artist_id] = releases
+    return _mb_releases_cache[artist_id]
+
+
+def release_lengths(release: dict) -> list[int]:
+    """Return the track lengths of a MusicBrainz release in seconds."""
+    return [round((t.get("length") or 0) / 1000)
+            for m in release.get("media") or [] for t in m.get("tracks") or []]
+
+
+def same_lengths(a: list[int], b: list[int]) -> bool:
+    """True when both track lists have the same size and almost the same lengths."""
+    if len(a) != len(b) or not a:
+        return False
+    close = sum(abs(x - y) <= 3 for x, y in zip(a, b))
+    return close >= max(1, round(0.8 * len(a)))
+
+
+# Ukrainian national transliteration, plus Russian letters.
+TRANSLIT = str.maketrans({
+    "а": "a", "б": "b", "в": "v", "г": "h", "ґ": "g", "д": "d", "е": "e", "є": "ie",
+    "ж": "zh", "з": "z", "и": "y", "і": "i", "ї": "i", "й": "i", "к": "k", "л": "l",
+    "м": "m", "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch", "ь": "", "ю": "iu",
+    "я": "ia", "ё": "e", "ъ": "", "ы": "y", "э": "e", "'": "", "’": "", "ʼ": "",
+})
+
+
+def translit_keys(text: str) -> set[str]:
+    """Return loose Latin keys of a title. Different transliteration styles give the same key."""
+    base = unicodedata.normalize("NFKC", text).casefold().translate(TRANSLIT)
+    keys = {norm(base)}
+    # Common variants: "g" for "г", "i" for "и", "y" for the first letter of "є", "ю", "я", "ї", "й".
+    for a, b in (("h", "g"), ("y", "i"), ("ie", "ye"), ("iu", "yu"), ("ia", "ya"), ("kh", "h")):
+        keys |= {k.replace(a, b) for k in keys}
+    return {k for k in keys if k}
+
+
+def same_title(a: str, b: str) -> bool:
+    return norm(a) == norm(b) or bool(translit_keys(a) & translit_keys(b))
+
+
+def mb_release_group(release: Release) -> tuple[dict, str, str] | None:
+    """Find the MusicBrainz release group of a release.
+
+    Return (group, method, artist ID). The method is "title" (also after transliteration),
+    or "tracks" when the titles differ (for example, a translated title)
+    and the track lengths match one edition.
+    """
+    kind = release.kind.casefold()
+
+    def rank(g: dict) -> tuple:
+        date = g.get("first-release-date") or ""
+        return ((g.get("primary-type") or "").casefold() == kind,
+                not g.get("secondary-types"),  # prefer a studio release to a compilation or live
+                bool(release.year) and date[:4] == release.year,
+                bool(date))
+
+    artist = release.artist
+    artist_ids = mb_artist_ids(artist)
+    if not artist_ids and ", " in artist:
+        artist_ids = mb_artist_ids(artist.split(", ")[0])  # a joint release: use the first artist
+    # Several artists can have the same name. The first one with this title wins.
+    for artist_id in artist_ids:
+        found = [g for g in mb_artist_groups(artist_id) if same_title(g.get("title", ""), release.title)]
+        if found:
+            return max(found, key=rank), "title", artist_id
+    # Compare the track lengths with each edition of the artist's releases.
+    lengths = [t.duration or 0 for t in release.tracks]
+    if not artist_ids or not all(lengths) or len(lengths) != (release.total or len(lengths)):
+        return None
+    # The browse result of the release groups also has their genres.
+    groups = {g["id"]: g for g in mb_artist_groups(artist_ids[0])}
+    found = [groups.get(r["release-group"]["id"], r["release-group"])
+             for r in mb_artist_releases(artist_ids[0])
+             if r.get("release-group") and same_lengths(lengths, release_lengths(r))]
+    if found:
+        return max(found, key=rank), "tracks", artist_ids[0]
+    return None
+
+
+def mb_release_group_by_id(mbid: str) -> tuple[dict, str, str | None] | None:
+    group = mb_get(f"release-group/{mbid}", {"inc": "genres+artist-credits"})
+    if not group:
+        return None
+    credits = group.get("artist-credit") or [{}]
+    return group, "id", (credits[0].get("artist") or {}).get("id")
+
+
+def mb_artist_genres(artist_id: str) -> list[dict]:
+    if artist_id not in _mb_genres_cache:
+        _mb_genres_cache[artist_id] = (mb_get(f"artist/{artist_id}", {"inc": "genres"})
+                                       or {}).get("genres") or []
+    return _mb_genres_cache[artist_id]
+
+
+def genre_title(name: str) -> str:
+    """'atmospheric black metal' -> 'Atmospheric Black Metal', 'post-punk' -> 'Post-Punk'."""
+    small = {"and", "of", "the", "n", "in"}
+    words = re.split(r"(\s+|-|&|/)", name)
+    return "".join(w if i and w in small else w[:1].upper() + w[1:] for i, w in enumerate(words))
+
+
+def mb_genre(group: dict, artist_id: str | None) -> str | None:
+    """Return the main genre: the artist's genre with most votes, else the release genre.
+
+    One genre per artist keeps all albums of the artist in one genre.
+    With equal votes, the longer (more specific) name wins.
+    """
+    genres = (mb_artist_genres(artist_id) if artist_id else []) or group.get("genres") or []
+    if not genres:
+        return None
+    best = max(genres, key=lambda g: (g.get("count", 0), len(g.get("name", ""))))
+    return genre_title(best["name"])
+
+
+def sort_date(date: str | None) -> str | None:
+    """'2003' -> '2003-00-00'. Equal length keeps the order when a player ignores punctuation."""
+    if not date or not re.match(r"^\d{4}", date):
+        return None
+    parts = (date.split("-") + ["00", "00"])[:3]
+    return "-".join(p.zfill(2) for p in parts)
+
+
 # ---------------------------------------------------------------- tags
 
 
@@ -324,9 +542,14 @@ class Tags:
     """A small common interface over ID3, Vorbis comments, and MP4 atoms."""
 
     ID3_FRAMES = {"title": TIT2, "artist": TPE1, "album": TALB, "albumartist": TPE2,
-                  "date": TDRC, "tracknumber": TRCK, "genre": TCON}
+                  "date": TDRC, "tracknumber": TRCK, "genre": TCON, "albumsort": TSOA}
     MP4_KEYS = {"title": "\xa9nam", "artist": "\xa9ART", "album": "\xa9alb",
-                "albumartist": "aART", "date": "\xa9day", "genre": "\xa9gen", "lyrics": "\xa9lyr"}
+                "albumartist": "aART", "date": "\xa9day", "genre": "\xa9gen", "lyrics": "\xa9lyr",
+                "albumsort": "soal"}
+    # The same names as MusicBrainz Picard uses.
+    ID3_TXXX = {"mb_releasegroupid": "MusicBrainz Release Group Id"}
+    MP4_FREEFORM = {"mb_releasegroupid": "----:com.apple.iTunes:MusicBrainz Release Group Id"}
+    VORBIS_KEYS = {"mb_releasegroupid": "musicbrainz_releasegroupid"}
 
     def __init__(self, path: Path):
         self.path = path
@@ -354,13 +577,20 @@ class Tags:
             if key == "lyrics":
                 frames = f.getall("USLT")
                 return frames[0].text if frames else None
-            frame = f.get(self.ID3_FRAMES[key].__name__)
+            if key in self.ID3_TXXX:
+                frame = f.get("TXXX:" + self.ID3_TXXX[key])
+            else:
+                frame = f.get(self.ID3_FRAMES[key].__name__)
             return str(frame.text[0]) if frame and frame.text and str(frame.text[0]).strip() else None
         if self.kind == ".m4a":
             if key == "tracknumber":
                 return str(f["trkn"][0][0]) if f.get("trkn") and f["trkn"][0][0] else None
+            if key in self.MP4_FREEFORM:
+                value = f.get(self.MP4_FREEFORM[key])
+                return bytes(value[0]).decode("utf-8", "replace") if value else None
             value = f.get(self.MP4_KEYS[key])
             return str(value[0]) if value and str(value[0]).strip() else None
+        key = self.VORBIS_KEYS.get(key, key)
         value = f.get(key) or (f.get("unsyncedlyrics") if key == "lyrics" else None)
         return value[0] if value and value[0].strip() else None
 
@@ -370,6 +600,8 @@ class Tags:
             if key == "lyrics":
                 f.delall("USLT")
                 f.add(USLT(encoding=3, lang="und", desc="", text=value))
+            elif key in self.ID3_TXXX:
+                f.add(TXXX(encoding=3, desc=self.ID3_TXXX[key], text=value))
             else:
                 if key == "tracknumber" and total:
                     value = f"{value}/{total}"
@@ -377,10 +609,12 @@ class Tags:
         elif self.kind == ".m4a":
             if key == "tracknumber":
                 f["trkn"] = [(int(value), total or 0)]
+            elif key in self.MP4_FREEFORM:
+                f[self.MP4_FREEFORM[key]] = [MP4FreeForm(value.encode("utf-8"))]
             else:
                 f[self.MP4_KEYS[key]] = [value]
         else:
-            f[key] = [value]
+            f[self.VORBIS_KEYS.get(key, key)] = [value]
             if key == "tracknumber" and total:
                 f["tracktotal"] = [str(total)]
         self.changed.append(key)
@@ -591,6 +825,8 @@ class Downloader:
         log(OUT(f"   {folder}", "dim"))
 
         genre = self.args.genre or self.lib.artist_genre(artist_dir)
+        self.find_musicbrainz(release, folder, need_genre=not genre)
+        genre = genre or release.mb_genre
         cover = None if self.args.no_cover else self.get_cover(release.cover_url, folder)
         failed = 0
         for t in release.tracks:
@@ -605,6 +841,48 @@ class Downloader:
         if failed:
             warn(ERR(f"  ! {failed} of {total} tracks failed. Run the command again to retry.",
                      "bold", "red"))
+
+    def find_musicbrainz(self, release: Release, folder: Path, need_genre: bool) -> None:
+        """Set release.sort (first release date) and release.mb_genre from MusicBrainz."""
+        if release.kind in ("Playlist", "Track"):
+            return
+        local = {} if self.args.overwrite_tags else self.lib.folder_consensus(folder)
+        need_sort = not local.get("albumsort")
+        need_genre = need_genre and not local.get("genre")
+        if not need_sort and not need_genre:
+            return  # the folder already has the tags; new files copy them
+        if self.args.no_musicbrainz:
+            date = sort_date(release.year)
+            if need_sort and date:
+                release.sort = f"{date} {release.title}"
+            return
+        match = None
+        try:
+            if local.get("mb_releasegroupid"):
+                match = mb_release_group_by_id(local["mb_releasegroupid"])
+            else:
+                match = mb_release_group(release)
+            if match and need_genre:
+                release.mb_genre = mb_genre(match[0], match[2])
+        except Exception as exc:  # noqa: BLE001 - MusicBrainz is optional
+            warn(ERR(f"  ! MusicBrainz lookup error: {exc}", "yellow"))
+        if match:
+            group, method, _ = match
+            release.mb_id = group.get("id")
+            line = (OUT("   MusicBrainz: ", "dim")
+                    + OUT(group.get("first-release-date") or "no date", "magenta")
+                    + OUT(f" \"{group.get('title')}\" ({group.get('primary-type') or '?'}, "
+                          f"match by {method}, {group.get('id')})", "dim"))
+            if release.mb_genre:
+                line += OUT(", genre: ", "dim") + OUT(release.mb_genre, "magenta")
+            log(line)
+        else:
+            log(OUT("   MusicBrainz: not found, the sort tag uses the year", "yellow"))
+        if need_sort:
+            date = (sort_date(match[0].get("first-release-date")) if match else None) \
+                or sort_date(release.year)
+            if date:
+                release.sort = f"{date} {release.title}"
 
     def process_track(self, release: Release, t: Track, folder: Path, total: int,
                       genre: str | None, cover: bytes | None) -> str:
@@ -634,6 +912,8 @@ class Downloader:
             "date": release.year,
             "tracknumber": str(t.number) if t.number else None,
             "genre": genre,
+            "albumsort": release.sort,
+            "mb_releasegroupid": release.mb_id,
         }
         wanted.update(local)
         if self.args.genre:
@@ -757,13 +1037,16 @@ def main() -> int:
     parser.add_argument("--only", choices=("all", "albums", "singles"), default="all",
                         help="for artist URLs: which releases to process (default: %(default)s)")
     parser.add_argument("--genre", help="genre tag; by default the script takes the most common "
-                                        "genre from the artist's existing files")
+                                        "genre from the artist's existing files, "
+                                        "else the artist's genre in MusicBrainz")
     parser.add_argument("--no-download", action="store_true",
                         help="do not download missing tracks; only fix tags of existing files")
     parser.add_argument("--overwrite-tags", action="store_true",
                         help="replace existing tags; by default only empty tags are filled")
     parser.add_argument("--no-lyrics", action="store_true", help="do not look up lyrics")
     parser.add_argument("--no-cover", action="store_true", help="do not download or embed covers")
+    parser.add_argument("--no-musicbrainz", action="store_true",
+                        help="do not use MusicBrainz for the album sort tag and the genre")
     parser.add_argument("--cookies-from-browser", metavar="BROWSER",
                         help="use cookies of this browser (firefox, chrome, ...), "
                              "for example for Premium quality or age-restricted tracks")
