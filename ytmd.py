@@ -174,6 +174,8 @@ def classify(url: str) -> tuple[str, str]:
         return "artist", m.group(1)
     if m := re.fullmatch(r"/browse/(MPREb_[\w-]+)", path):
         return "album", m.group(1)
+    if m := re.fullmatch(r"/(@[^/]+)", path):
+        return "handle", m.group(1)
     if path == "/watch" and "v" in query:
         return "track", query["v"][0]
     if "list" in query:
@@ -184,6 +186,20 @@ def classify(url: str) -> tuple[str, str]:
     if parsed.netloc.endswith("youtu.be") and path:
         return "track", path.lstrip("/")
     raise ValueError(f"Unsupported URL: {url}")
+
+
+def resolve_handle(yt: YTMusic, handle: str) -> tuple[str, str]:
+    """Return (kind, id) for a channel handle such as '@Artist'."""
+    # ytmusicapi has no public method for this. YouTube Music resolves
+    # only its own URLs, so the request always uses music.youtube.com.
+    response = yt._send_request("navigation/resolve_url",
+                                {"url": f"https://music.youtube.com/{handle}"})
+    browse_id = response.get("endpoint", {}).get("browseEndpoint", {}).get("browseId", "")
+    if browse_id.startswith("UC"):
+        return "artist", browse_id
+    if browse_id.startswith("MPREb_"):
+        return "album", browse_id
+    raise ValueError(f"Cannot find a YouTube Music channel for {handle}")
 
 
 # ---------------------------------------------------------------- names
@@ -1046,6 +1062,8 @@ class Downloader:
 def run(url: str, dl: Downloader, args: argparse.Namespace) -> None:
     yt = dl.yt
     kind, ident = classify(url)
+    if kind == "handle":
+        kind, ident = resolve_handle(yt, ident)
     if kind == "album":
         dl.process_release(load_album(yt, ident))
     elif kind == "album_playlist":

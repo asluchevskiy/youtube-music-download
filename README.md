@@ -42,7 +42,7 @@ ln -s "$PWD/ytmd" ~/.local/bin/ytmd
 ytmd "https://music.youtube.com/channel/UCweAx0TIRdAylp6G1nviqbQ"
 ```
 
-The script accepts artist (`/channel/`), album (`/browse/MPREb_`, `OLAK5uy_`),
+The script accepts artist (`/channel/`, `/@handle`), album (`/browse/MPREb_`, `OLAK5uy_`),
 track (`/watch?v=`), and playlist (`/playlist?list=PL`) URLs.
 
 Main options:
