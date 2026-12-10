@@ -207,6 +207,8 @@ def resolve_handle(yt: YTMusic, handle: str) -> tuple[str, str]:
 
 def safe_name(name: str, limit: int = 150) -> str:
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip().rstrip(".")
+    # A leading dot hides the file or folder in Linux, and players can skip it.
+    name = name.lstrip(". ")
     return name[:limit] or "_"
 
 
