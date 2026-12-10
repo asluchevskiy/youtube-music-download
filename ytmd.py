@@ -2,9 +2,12 @@
 """Download music from YouTube Music into a local library.
 
 Library layout (same as ~/music):
-    <Artist>/<Album> (<Year>)/NN - <Title>.mp3
-    <Artist>/<Single> (Single) (<Year>)/NN - <Title>.mp3
-    <Artist>/<Album> (<Year>)/cover.jpg
+    <Artist>/<Year> - <Album>/NN - <Title>.mp3
+    <Artist>/<Year> - <Single> (Single)/NN - <Title>.mp3
+    <Artist>/<Year> - <Album>/cover.jpg
+
+The year is the year of the first release. If an artist has more than one release
+in a year, the folders of that year get the full date: "2010-01-03 - <Album>".
 
 Metadata comes from ytmusicapi. Audio comes from yt-dlp.
 Lyrics come from LRCLIB (synced) or YouTube Music (plain).
@@ -218,12 +221,23 @@ def norm(text: str) -> str:
     return re.sub(r"[\W_]+", "", text)
 
 
+DATED_FOLDER = re.compile(r"^(\d{4})(?:-\d\d-\d\d)? - (.+)$")
+
+
+def split_dated(name: str) -> tuple[str | None, str]:
+    """'2010-01-03 - Title (Live)' -> ('2010', 'Title (Live)'). A name without a date gives None."""
+    m = DATED_FOLDER.match(name)
+    return (m.group(1), m.group(2)) if m else (None, name)
+
+
 def strip_folder_suffixes(name: str) -> str:
-    """'Title (Single) (2017)' -> 'Title'."""
+    """'2017 - Title (Single)' or 'Title (Single) (2017)' -> 'Title'."""
+    name = split_dated(name)[1]
     prev = None
     while prev != name:
         prev = name
-        name = re.sub(r"\s*\((?:\d{4}|single|сингл|ep|live)\)\s*$", "", name, flags=re.I)
+        name = re.sub(r"\s*\((?:\d{4}|single|сингл|ep|live|reissue \d{4})\)\s*$", "", name,
+                      flags=re.I)
     return name
 
 
@@ -235,15 +249,72 @@ def strip_track_prefix(stem: str) -> tuple[int | None, str]:
     return None, stem
 
 
-def release_folder_name(release: Release) -> str:
+def release_folder_title(release: Release) -> str:
+    """Folder name without the date: 'Title (Single)'."""
     name = release.title
     if release.kind.lower() == "single":
         name += " (Single)"
     elif release.kind.lower() == "ep":
         name += " (EP)"
-    if release.year:
-        name += f" ({release.year})"
-    return safe_name(name)
+    return name
+
+
+def dated_folder_name(date: str | None, title: str, same_year: int = 0) -> str:
+    """Return '<Year> - <Title>', or '<YYYY-MM-DD> - <Title>' if the artist has other
+    releases in the same year (same_year > 0). Without a date, return the title only."""
+    if not date:
+        return safe_name(title)
+    return safe_name(f"{date if same_year else date[:4]} - {title}")
+
+
+def folder_date(folder: Path) -> str:
+    """Return the release date 'YYYY-MM-DD' of an album folder.
+
+    The date comes from the album sort tag, then from the folder name. If the tag has
+    another year than the folder name, the folder name wins."""
+    year = split_dated(folder.name)[0]
+    named = re.match(r"^\d{4}-\d\d-\d\d", folder.name)
+    for f in sorted(folder.rglob("*")):
+        if f.suffix.lower() not in AUDIO_EXTS:
+            continue
+        try:
+            m = re.match(r"^(\d{4})-(\d\d)-(\d\d)", Tags(f).get("albumsort") or "")
+        except Exception:  # noqa: BLE001 - a damaged file must not stop the run
+            continue
+        if m and (not year or m.group(1) == year):
+            return m.group(0)
+        break
+    if named:
+        return named.group(0)
+    return f"{year}-00-00" if year else ""
+
+
+def year_folders(artist_dir: Path, year: str) -> list[Path]:
+    """Return the album folders of an artist that start with this year."""
+    if not artist_dir.is_dir():
+        return []
+    return sorted(d for d in artist_dir.iterdir()
+                  if d.is_dir() and split_dated(d.name)[0] == year)
+
+
+def arrange_year(artist_dir: Path, year: str, extra: int = 0,
+                 dry_run: bool = False) -> list[tuple[Path, str]]:
+    """Give the folders of one year the correct date prefix.
+
+    One release in the year gets '2010 - ', more releases get the full date '2010-01-03 - '.
+    extra counts releases that do not have a folder yet (a dry run).
+    Return the renames as (folder, new name). Rename only if dry_run is false."""
+    folders = year_folders(artist_dir, year)
+    others = len(folders) + extra - 1
+    changes = []
+    for folder in folders:
+        new = dated_folder_name(folder_date(folder), split_dated(folder.name)[1], others)
+        if new == folder.name:
+            continue
+        changes.append((folder, new))
+        if not dry_run and not (artist_dir / new).exists():
+            folder.rename(artist_dir / new)
+    return changes
 
 
 # ---------------------------------------------------------------- metadata
@@ -749,18 +820,27 @@ class Library:
         return self.root / safe_name(artist)
 
     @staticmethod
-    def release_dir(artist_dir: Path, release: Release) -> Path:
-        """Return the existing album folder (loose name match) or a new path."""
-        if artist_dir.is_dir():
-            wanted = norm(release.title)
-            candidates = [d for d in artist_dir.iterdir()
-                          if d.is_dir() and norm(strip_folder_suffixes(d.name)) == wanted]
-            if release.year:
-                same_year = [d for d in candidates if f"({release.year})" in d.name]
-                candidates = same_year or candidates
-            if candidates:
-                return candidates[0]
-        return artist_dir / release_folder_name(release)
+    def find_release_dir(artist_dir: Path, release: Release) -> Path | None:
+        """Return the existing album folder (loose name match) or None."""
+        if not artist_dir.is_dir():
+            return None
+        wanted = norm(release.title)
+        candidates = sorted(d for d in artist_dir.iterdir()
+                            if d.is_dir() and norm(strip_folder_suffixes(d.name)) == wanted)
+        if release.year:
+            # The folder year is the first release; YouTube Music often has a reissue year.
+            same_year = [d for d in candidates if release.year in d.name]
+            candidates = same_year or candidates
+        return candidates[0] if candidates else None
+
+    @staticmethod
+    def new_release_dir(artist_dir: Path, release: Release) -> Path:
+        """Return the path of a new album folder: '<Year> - <Title>' or '<Date> - <Title>'."""
+        date = sort_date(release.sort[:10] if release.sort else release.year)
+        if release.kind in ("Playlist", "Track"):
+            date = None
+        others = len(year_folders(artist_dir, date[:4])) if date else 0
+        return artist_dir / dated_folder_name(date, release_folder_title(release), others)
 
     @staticmethod
     def find_track_file(folder: Path, track: Track) -> Path | None:
@@ -904,15 +984,24 @@ class Downloader:
 
     def process_release(self, release: Release) -> None:
         artist_dir = self.fix_name(self.lib.artist_dir(release.artist))
-        folder = self.fix_name(self.lib.release_dir(artist_dir, release))
+        existing = self.lib.find_release_dir(artist_dir, release)
         total = release.total or len(release.tracks)
         log("\n" + OUT("== ", "bold", "cyan") + OUT(release.artist, "bold", "cyan")
             + OUT(" - ", "cyan") + OUT(release.title, "bold")
             + OUT(f" [{release.kind}, {total} tracks]", "dim"))
-        log(OUT(f"   {folder}", "dim"))
 
         genre = self.args.genre or self.lib.artist_genre(artist_dir)
-        self.find_musicbrainz(release, folder, need_genre=not genre)
+        if existing:
+            folder = self.fix_name(existing)
+            self.find_musicbrainz(release, folder, need_genre=not genre)
+        else:
+            # A new folder name needs the first release date from MusicBrainz.
+            self.find_musicbrainz(release, None, need_genre=not genre)
+            if release.sort and release.kind not in ("Playlist", "Track"):
+                # The year tag is the first release year, as in the folder name.
+                release.year = release.sort[:4]
+            folder = self.lib.new_release_dir(artist_dir, release)
+        log(OUT(f"   {folder}", "dim"))
         genre = genre or release.mb_genre
         cover = None if self.args.no_cover else self.get_cover(release.cover_url, folder)
         failed = 0
@@ -928,12 +1017,21 @@ class Downloader:
         if failed:
             warn(ERR(f"  ! {failed} of {total} tracks failed. Run the command again to retry.",
                      "bold", "red"))
+        year = split_dated(folder.name)[0]
+        if not existing and year:
+            # Other releases of the same year get the full date in the folder name.
+            extra = 0 if folder.is_dir() else 1
+            for old, new in arrange_year(artist_dir, year, extra, self.args.dry_run):
+                verb = "would rename" if self.args.dry_run else "renamed"
+                log(OUT(f"  {verb} {old.name!r} -> {new}", "yellow"))
 
-    def find_musicbrainz(self, release: Release, folder: Path, need_genre: bool) -> None:
-        """Set release.sort (first release date) and release.mb_genre from MusicBrainz."""
+    def find_musicbrainz(self, release: Release, folder: Path | None, need_genre: bool) -> None:
+        """Set release.sort (first release date) and release.mb_genre from MusicBrainz.
+        folder is None for a new album."""
         if release.kind in ("Playlist", "Track"):
             return
-        local = {} if self.args.overwrite_tags else self.lib.folder_consensus(folder)
+        local = {} if self.args.overwrite_tags or folder is None \
+            else self.lib.folder_consensus(folder)
         # A damaged sort tag (mojibake, invisible characters) needs a new lookup.
         need_sort = not local.get("albumsort") or clean_text(local["albumsort"]) != local["albumsort"]
         need_genre = need_genre and not local.get("genre")
@@ -1123,7 +1221,7 @@ def config_args(argv: list[str]) -> list[str]:
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Download albums, artists, playlists, and tracks from YouTube Music "
-                    "into a library with the layout <Artist>/<Album> (<Year>)/NN - <Title>.",
+                    "into a library with the layout <Artist>/<Year> - <Album>/NN - <Title>.",
         epilog=f"Default options are read from {config_path()}, one or more options per line.")
     parser.add_argument("urls", nargs="+", help="music.youtube.com URLs")
     parser.add_argument("-o", "--output", default="~/music",

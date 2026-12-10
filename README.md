@@ -4,8 +4,13 @@
 [YouTube Music](https://music.youtube.com/) into a local music library.
 
 ```
-~/music/<Artist>/<Album> (<Year>)/01 - <Title>.mp3
+~/music/<Artist>/<Year> - <Album>/01 - <Title>.mp3
 ```
+
+The year is the year of the first release (from MusicBrainz). If an artist has more than one
+release in a year, the folders of that year get the full date, for example
+`2010-01-03 - <Album>`. Then sorting by name gives the chronological order.
+The script renames the other folders of the year when it adds a new release.
 
 For each track, the script:
 
